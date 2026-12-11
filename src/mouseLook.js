@@ -7,12 +7,19 @@ export class MouseLook {
     this.leftAt = -1e9;
     this.head = { x: 0, y: 0 };
     this.eye = { x: 0, y: 0 };
-    window.addEventListener('pointermove', (e) => (this.pos = { x: e.clientX, y: e.clientY }));
+    // 手指：只有按在角色畫面上才看過去（滑面板、兩指縮放時不看）
+    const look = (e) => {
+      if (e.pointerType === 'touch' && !(e.isPrimary && e.target.id === 'gl')) return;
+      this.pos = { x: e.clientX, y: e.clientY };
+    };
+    window.addEventListener('pointermove', look);
+    window.addEventListener('pointerdown', look);
     const leave = () => {
       if (this.pos) this.leftAt = performance.now();
       this.pos = null;
     };
     document.documentElement.addEventListener('pointerleave', leave);
+    for (const ev of ['pointerup', 'pointercancel']) window.addEventListener(ev, (e) => e.pointerType === 'touch' && e.isPrimary && leave());
     window.addEventListener('blur', leave);
   }
 

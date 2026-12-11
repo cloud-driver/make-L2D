@@ -2,7 +2,8 @@
 <html lang="zh-Hant">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#16161c" />
     <title>L2D 程式綁骨</title>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
@@ -11,9 +12,13 @@
       <canvas id="gl"></canvas>
       <canvas id="overlay"></canvas>
       <video id="cam" playsinline muted></video>
+      <canvas id="camPoints"></canvas>
       <div id="hud"></div>
+      <div id="toast" role="status"></div>
+      <div id="exprs"></div>
     </div>
     <aside id="panel"></aside>
+    <nav id="dock"></nav>
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>

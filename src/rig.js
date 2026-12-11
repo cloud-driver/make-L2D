@@ -9,6 +9,7 @@
 import { DEG, clamp, smoothstep } from './math.js';
 import { lidWarp } from './lids.js';
 import { bendEar } from './ears.js';
+import { mouthPose, mouthWarp, mouthWeights, mouthCorners, sampleGrid } from './mouth.js';
 
 export function buildMesh(w, h, divisions = 20) {
   const long = Math.max(w, h);
@@ -49,7 +50,7 @@ export function buildMesh(w, h, divisions = 20) {
       }
     }
   }
-  return { cols, rows, vertexCount: vc, local, uvs, indices, lines };
+  return { cols, rows, w, h, vertexCount: vc, local, uvs, indices, lines };
 }
 
 // 頭部的凸出程度：u、v = 離頭中心的距離（1 = 輪廓）。正面大片接近 1，到輪廓邊緣平滑地降到 0。
@@ -67,6 +68,10 @@ function bulge(u, v) {
   return pu * pv;
 }
 
+// 頭髮分兩段擺動：上半段跟著頭甩，下半段掛在上半段的尾端，慢半拍才跟上、停下時再多甩一下
+const JOINT = 0.4; // 兩段的交界（0 = 髮根、1 = 髮尾）
+const TIP_MAX = 0.4; // 下半段最多比上半段多彎幾弧度
+
 const HAIR_SHELL = new Set(['hairBack', 'hairSide', 'hairFront', 'hairFrontBase', 'ahoge', 'ear']);
 
 export class Rig {
@@ -77,7 +82,9 @@ export class Rig {
     this.lids = lids;
     this.layers = model.layers.map((def, index) => {
       const { w, h } = sizes[index];
-      const mesh = buildMesh(w, h, def.mesh || 28);
+      // 嘴唇的線很細，格子要密一點才變形得準
+      const mesh = buildMesh(w, h, def.mesh || (def.role === 'mouth' ? 60 : 28));
+      mesh.mirror = mirror;
       if (mirror) for (let i = 0; i < mesh.local.length; i += 2) mesh.local[i] = w - mesh.local[i];
       return {
         def,
@@ -95,6 +102,16 @@ export class Rig {
     this.hairShell = this.measureHairShell();
     this.mouthCurrent = null;
     this.time = 0;
+  }
+
+  // 嘴型的輪廓（見 mouth.js）；null = 量不出來，用挑最接近一張的做法
+  setMouths(shapes) {
+    this.layers.forEach((L, i) => {
+      L.mouth = shapes?.[i] || null;
+      if (!L.mouth) return;
+      L.mouthBind = mouthWeights(L.mouth, L.def, L.mesh);
+      L.mouthMove = new Float32Array(L.mesh.vertexCount * 2);
+    });
   }
 
   resolveClips() {
@@ -216,10 +233,12 @@ export class Rig {
     const R = this.model.rig;
     const { xform, out: TT, headWeight, roll, broll } = this.makeTransform(P, opt.morph ? 0 : P.angleX, opt.morph?.turn || 0);
 
-    // ---- 嘴型：選最接近的那張，再用縮放補足中間值 ----
+    // ---- 嘴型：連續變形（見 mouth.js）；量不出輪廓的模型，選最接近的那張，再用縮放補足中間值 ----
     const mouths = this.layers.filter((L) => L.def.role === 'mouth' && !L.def.hidden);
+    const lips = mouthPose(mouths, P.mouthOpen, P.mouthForm, opt.morph);
+    const lipsBend = mouths.some((L) => L.def.state.form < 0); // 有專門的不開心嘴型圖，就不用再彎
     let mouthPick = null;
-    if (mouths.length) {
+    if (mouths.length && !lips) {
       const dist = (L) => {
         const s = L.def.state;
         return (P.mouthOpen - s.open) ** 2 + 0.5 * (P.mouthForm - s.form) ** 2;
@@ -287,7 +306,8 @@ export class Rig {
       // ---- 嘴巴 ----
       let mouthScale = null;
       if (def.role === 'mouth') {
-        if (L !== mouthPick) alpha = 0;
+        if (lips) alpha *= lips.alpha.get(L) || 0;
+        else if (L !== mouthPick) alpha = 0;
         else {
           const s = def.state;
           const sx = 1 + (P.mouthForm - s.form) * 0.08;
@@ -303,7 +323,7 @@ export class Rig {
       let ph = null;
       if (L.follow) {
         const { src, root, len } = L.follow;
-        if (src.def.physics && src.phys) ph = { rx: root[0], ry: root[1], len, ds: src.def.physics.dir === 'up' ? -1 : 1, angle: src.phys.angle };
+        if (src.def.physics && src.phys) ph = { rx: root[0], ry: root[1], len, ds: src.def.physics.dir === 'up' ? -1 : 1, angle: src.phys.angle, tip: src.phys.tip };
       } else if (def.physics) {
         const pd = def.physics;
         const root = this.physRoot(L);
@@ -321,7 +341,7 @@ export class Rig {
         const restX = sx + dirx * len, restY = sy2 + diry * len;
         let st = L.phys;
         if (!st || st.len !== len) {
-          st = L.phys = { tipX: restX, tipY: restY, vx: 0, vy: 0, len, angle: 0 };
+          st = L.phys = { tipX: restX, tipY: restY, vx: 0, vy: 0, len, angle: 0, t2: null, w2: 0, tip: 0 };
         }
         const k = pd.stiffness, c = pd.damping;
         const steps = Math.max(1, Math.ceil(dt / (1 / 240)));
@@ -340,7 +360,16 @@ export class Rig {
         dyn = Math.atan2(Math.sin(dyn), Math.cos(dyn));
         dyn = clamp(dyn * pd.gain * physGain, -pd.maxAngle, pd.maxAngle);
         st.angle = restAngle + dyn - rollTotal;
-        ph = { rx: root[0], ry: root[1], len, ds, angle: st.angle };
+        // 下半段：一個追著上半段角度跑的彈簧，比較軟、比較晚停
+        if (st.t2 === null) st.t2 = st.angle;
+        const k2 = k * 0.8, c2 = Math.sqrt(k2) * 0.75;
+        for (let i = 0; i < steps; i++) {
+          st.w2 += (k2 * (st.angle - st.t2) - c2 * st.w2) * h;
+          st.t2 += st.w2 * h;
+        }
+        // 用 tanh 慢慢碰到上限，不會突然卡住
+        st.tip = TIP_MAX * Math.tanh(((st.t2 - st.angle) * pd.tip * (R.tipGain ?? 1) * 1.6) / TIP_MAX);
+        ph = { rx: root[0], ry: root[1], len, ds, angle: st.angle, tip: st.tip };
       }
 
       const icx = ox + L.w / 2, icy = oy + L.h / 2; // 圖層中心
@@ -350,6 +379,8 @@ export class Rig {
       const mk = opt.morph && L.morph ? opt.morph.k : 0;
       const toFront = opt.morph?.side && L.morph ? L.morph[opt.morph.dir] : null; // 側臉圖 → 正面的位移
       const D = mk ? L.morph[opt.morph.dir] : null;
+      const lip = lips && L.mouth ? mouthCorners(lips.contour) : null;
+      if (lip) mouthWarp(L, lips.contour, L.mouthMove);
       for (let i = 0; i < n; i++) {
         let x = local[i * 2] + ox, y = local[i * 2 + 1] + oy;
 
@@ -394,6 +425,17 @@ export class Rig {
               break;
           }
         }
+        if (lip) {
+          x += L.mouthMove[i * 2];
+          y += L.mouthMove[i * 2 + 1];
+          if (P.mouthForm < 0 || P.mouthSkew) {
+            // 嘴角往下（不開心）、單邊嘴角往上（壞笑）
+            const W = lip.xr - lip.xl, du = x - (lip.xl + lip.xr) / 2, u = du / (W * 0.8);
+            const bend = lipsBend ? 0 : Math.max(0, -P.mouthForm);
+            const wgt = W * 0.13 * (1 - smoothstep(1, 1.35, Math.abs(du) / W)) * (1 - smoothstep(0.25, 0.75, Math.abs(y - lip.y) / W));
+            y += (bend * (Math.min(u * u, 1.5) - 0.35) - 1.5 * Math.max(0, u * Math.sign(P.mouthSkew)) ** 1.6 * Math.abs(P.mouthSkew)) * wgt;
+          }
+        }
         if (mouthScale) {
           x = mouthScale.cx + (x - mouthScale.cx) * mouthScale.sx;
           y = mouthScale.cy + (y - mouthScale.cy) * mouthScale.sy;
@@ -420,19 +462,41 @@ export class Rig {
           const d = ry * ph.ds;
           if (d > 0) {
             const nn = Math.min(d / ph.len, 1.5);
+            let lx = rx, ly = ry;
+            if (ph.tip && nn > JOINT) {
+              // 先彎下半段（繞交界），再彎整束（繞髮根）
+              const u = Math.min((nn - JOINT) / (1 - JOINT), 1.3);
+              const b = ph.tip * Math.pow(u, 1.3), jy = JOINT * ph.len * ph.ds;
+              const cb = Math.cos(b), sb = Math.sin(b);
+              lx = rx * cb - (ry - jy) * sb;
+              ly = jy + rx * sb + (ry - jy) * cb;
+            }
             const a = ph.angle * Math.pow(nn, 1.3);
             const ca = Math.cos(a), sa = Math.sin(a);
-            x = ph.rx + rx * ca - ry * sa;
-            y = ph.ry + rx * sa + ry * ca;
+            x = ph.rx + lx * ca - ly * sa;
+            y = ph.ry + lx * sa + ly * ca;
           }
         }
         const hw = headWeight(def, y);
         let bx = x, by = y;
-        if (toFront) {
+        if (lip) {
+          // 嘴唇已經移動了，位移要看移動後的位置
+          const gx = L.mesh.mirror ? L.w - (x - ox) : x - ox, gy = y - oy;
+          if (toFront) {
+            const [dx, dy] = sampleGrid(L.mesh, toFront, gx, gy);
+            bx += dx;
+            by += dy;
+          }
+          if (D) {
+            const [dx, dy] = sampleGrid(L.mesh, D, gx, gy);
+            x += dx * mk;
+            y += dy * mk;
+          }
+        } else if (toFront) {
           bx += toFront[i * 2];
           by += toFront[i * 2 + 1];
         }
-        if (D) {
+        if (D && !lip) {
           x += D[i * 2] * mk;
           y += D[i * 2 + 1] * mk;
         }

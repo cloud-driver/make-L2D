@@ -62,10 +62,10 @@ const ROLE_RULES = [
 ];
 
 export const ROLE_DEFAULTS = {
-  hairBack: { part: 'head', z: -0.22, curve: 0, physics: { stiffness: 45, damping: 6, gain: 0.7, rootFrac: 0.3 } },
+  hairBack: { part: 'head', z: -0.22, curve: 0, physics: { stiffness: 45, damping: 6, gain: 0.7, rootFrac: 0.3, tip: 0.6 } },
   hairSide: { part: 'head', z: 0.08, curve: 0.45, physics: { stiffness: 55, damping: 6, gain: 1, rootFrac: 0.04 } },
   hairFrontBase: { part: 'head', z: 0.06, curve: 0.95 },
-  hairFront: { part: 'head', z: 0.08, curve: 0.95, physics: { stiffness: 90, damping: 8, gain: 0.6, gravity: 0.3, rootFrac: 0.05 } },
+  hairFront: { part: 'head', z: 0.08, curve: 0.95, physics: { stiffness: 90, damping: 8, gain: 0.6, gravity: 0.3, rootFrac: 0.05, tip: 0.6 } },
   ahoge: { part: 'head', z: 0, curve: 0.3, physics: { stiffness: 70, damping: 4, gain: 0.8, gravity: 0.15, dir: 'up', rootFrac: 0.95 } },
   ear: { part: 'head', z: -0.05, curve: 0.3 },
   face: { part: 'head', z: 0, curve: 1 },
@@ -93,6 +93,7 @@ export const PHYSICS_DEFAULTS = {
   gravity: 0.6, // 歪頭時頭髮保持往下垂的程度（0~1）
   dir: 'down', // 'down' 往下垂；'up' 往上翹（呆毛）
   maxAngle: 0.7, // 最大擺動角度（弧度）
+  tip: 1, // 髮尾甩動：下半段比上半段慢半拍（0 = 整片一起擺）
 };
 
 export function inferRole(id) {
@@ -132,7 +133,7 @@ export function fillLayerDefaults(def) {
   if (def.curve == null) def.curve = d.curve;
   if (def.physics === undefined && d.physics) def.physics = { ...d.physics };
   if (def.physics) {
-    for (const [k, v] of Object.entries(PHYSICS_DEFAULTS)) if (def.physics[k] == null) def.physics[k] = v;
+    for (const [k, v] of Object.entries(PHYSICS_DEFAULTS)) if (def.physics[k] == null) def.physics[k] = d.physics?.[k] ?? v;
   }
   if (def.role === 'mouth' && !def.state) def.state = mouthState(def.id);
   if (EYE_ROLES.has(def.role) && !def.side) def.side = 'L';
@@ -229,6 +230,7 @@ export function prepareModel(model, sizes) {
   }
   rig.turn ||= { yaw: 0.7, pitch: 0.75, persp: 5 };
   if (rig.physicsGain == null) rig.physicsGain = 1;
+  if (rig.tipGain == null) rig.tipGain = 1;
 
   // 眼珠、高光預設裁切在同側的眼白裡
   const ids = new Set(model.layers.map((l) => l.id));

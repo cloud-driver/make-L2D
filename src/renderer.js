@@ -40,10 +40,13 @@ precision mediump float;
 uniform sampler2D uA;
 uniform sampler2D uB;
 uniform float uMix;
+uniform vec4 uSpot; // 一小塊橢圓（中心、半徑）用自己的混合比例
+uniform float uSpotMix;
 out vec4 outColor;
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
-  outColor = mix(texelFetch(uA, p, 0), texelFetch(uB, p, 0), uMix);
+  float k = mix(uSpotMix, uMix, smoothstep(0.6, 1.0, length((gl_FragCoord.xy - uSpot.xy) / uSpot.zw)));
+  outColor = mix(texelFetch(uA, p, 0), texelFetch(uB, p, 0), k);
 }`;
 
 function compile(gl, vs, fs) {
@@ -220,7 +223,8 @@ export class Renderer {
   }
 
   // 兩組圖層混合後畫到畫面上：drawA、drawB 各自畫一組，k = 0 全部是 A、1 全部是 B
-  blend(drawA, drawB, k) {
+  // spot = { x, y, rx, ry, k }：畫面上的一塊橢圓用另一個比例
+  blend(drawA, drawB, k, spot) {
     const gl = this.gl;
     [drawA, drawB].forEach((fn, i) => {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this._target(i).fb);
@@ -240,6 +244,9 @@ export class Renderer {
     gl.uniform1i(this.mixer.u.uA, 0);
     gl.uniform1i(this.mixer.u.uB, 1);
     gl.uniform1f(this.mixer.u.uMix, k);
+    gl.uniform1f(this.mixer.u.uSpotMix, spot ? spot.k : k);
+    if (spot) gl.uniform4f(this.mixer.u.uSpot, spot.x, this.canvas.height - spot.y, spot.rx, spot.ry);
+    else gl.uniform4f(this.mixer.u.uSpot, 0, 0, 1, 1);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 

@@ -59,6 +59,7 @@ export class FaceTracker {
       audio: false,
       video: {
         deviceId: deviceId ? { exact: deviceId } : undefined,
+        facingMode: deviceId ? undefined : 'user', // 手機預設用前鏡頭
         width: { ideal: 640 },
         height: { ideal: 480 },
         frameRate: { ideal: 60 },

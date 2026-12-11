@@ -8,6 +8,10 @@ import { buildMorph, mirrorModel, mirrorLids } from './morph.js';
 import { EXPRESSIONS, Expressions, addExpressionLayers } from './expressions.js';
 import { Ears, measureEars, mirrorEars } from './ears.js';
 import { MouseLook } from './mouseLook.js';
+import { CamPreview } from './camPreview.js';
+import { MicMouth } from './mic.js';
+import { measureMouths, mirrorMouths, linkMouths } from './mouth.js';
+import { MobileUI, compact, TOUCH } from './mobile.js';
 import { clamp, smoothstep } from './math.js';
 
 const $ = (s) => document.querySelector(s);
@@ -34,7 +38,11 @@ const settings = {
   earGain: 1, // 耳朵動的幅度
   side: true, // 有側臉圖時，轉頭換成側臉
   look: 'head', // 看向滑鼠：off / eyes / head
-  showCam: true,
+  camView: saved.showCam === false ? 'off' : 'points', // 鏡頭預覽：points / real / off
+  micId: '',
+  micGain: 1, // 麥克風靈敏度
+  micSize: 0.7, // 麥克風說話時嘴巴最多張多大（1 = 像在大喊）
+  framing: 'bust', // 手機上的取景：bust = 半身、full = 全身
   showMesh: false,
   showGuides: false,
   cameraId: '',
@@ -42,6 +50,7 @@ const settings = {
   ...saved,
   mapper: { ...MAPPER_DEFAULTS, ...(saved.mapper || {}) },
 };
+delete settings.showCam; // 舊版的設定
 if (OBS) settings.bg = 'clear';
 if (query.get('bg') && BGS[query.get('bg')]) settings.bg = query.get('bg');
 if (query.get('model')) settings.model = query.get('model');
@@ -54,6 +63,15 @@ const mapper = new FaceMapper(settings.mapper);
 const mouseLook = new MouseLook();
 const expr = new Expressions();
 const ears = new Ears();
+const mic = new MicMouth();
+const camPreview = new CamPreview($('#camPoints'));
+const CAM_VIEWS = {
+  points: '特徵點（不露臉）',
+  real: '真實畫面（會露臉！）',
+  off: '不顯示',
+};
+// 真實畫面只在這次有效，重開網頁或關鏡頭就回到不露臉
+if (!(settings.camView in CAM_VIEWS) || settings.camView === 'real') settings.camView = 'points';
 const LOOKS = {
   off: '關閉',
   head: '頭和眼睛（開鏡頭時暫停）',
@@ -61,7 +79,7 @@ const LOOKS = {
 };
 if (!LOOKS[settings.look]) settings.look = 'head';
 let rig = null, handles = [], current = null;
-let side = null; // 四分之三側臉：{ rigs: { '-1', '1' }, handles, dir, on, mix }
+let side = null; // 四分之三側臉：{ rigs: { '-1', '1' }, handles, dir, turn, mix, hair }
 let selectedLayer = -1;
 const manual = defaultParams(); // 手動滑桿的值
 let params = defaultParams(); // 這一幀實際用的值
@@ -118,8 +136,12 @@ function setupSide(data) {
   E.forEach((e, i) => (rigs[-1].layers[i].ear = e));
   mirrorEars(E, sizes).forEach((e, i) => (rigs[1].layers[i].ear = e));
   for (const r of Object.values(rigs)) r.hairShell = rig.hairShell; // 兩組用同樣的殼，抬低頭時才會完全重疊
+  const M = measureMouths(left, data.images);
+  rigs[-1].setMouths(M);
+  rigs[1].setMouths(mirrorMouths(M, mx));
   buildMorph(rig, rigs, data.pairs, mx);
-  return { rigs, handles: rigs[-1].layers.map((L, i) => renderer.createLayer(data.images[i], L.mesh)), dir: -1, turn: 0, on: false, mix: 0, hair: 0, behind: !!data.pairs?.hairSideBehind };
+  linkMouths(rig, rigs);
+  return { rigs, handles: rigs[-1].layers.map((L, i) => renderer.createLayer(data.images[i], L.mesh)), dir: -1, turn: 0, mix: 0, hair: 0, behind: !!data.pairs?.hairSideBehind };
 }
 
 async function openModel(name) {
@@ -135,6 +157,7 @@ async function openModel(name) {
     const sizes = sizesOf(data.images);
     rig = new Rig(data.model, sizes, measureLids(data.model, data.images));
     measureEars(data.model, data.images).forEach((e, i) => (rig.layers[i].ear = e));
+    rig.setMouths(measureMouths(data.model, data.images));
     handles = rig.layers.map((L, i) => renderer.createLayer(data.images[i], L.mesh));
     current = { name, model: data.model };
     if (sideData) {
@@ -162,33 +185,68 @@ function fitView() {
   if (!current) return;
   const [W, H] = current.model.canvas;
   const w = glCanvas.width, h = glCanvas.height;
+  if (compact() && !OBS) return fitPhone(W, H, w, h);
   const s = Math.min(w / W, h / H) * 0.94;
   view = { scale: s, x: (w - W * s) / 2, y: (h - H * s) / 2 };
+}
+// 手機：半身把臉放大，全身就貼齊底邊（腳被切掉的地方才不會浮在半空中）
+function fitPhone(W, H, w, h) {
+  const { center, radius } = current.model.rig.head;
+  const top = Math.min(...current.model.layers.filter((l) => l.part === 'head' && !l.runtime).map((l) => l.y));
+  const full = settings.framing === 'full';
+  const s = full ? Math.min(w / W, h / H) : Math.min(w / (radius[0] * 4.6), h / ((center[1] + radius[1] * 2.4 - top) * 1.06));
+  view = { scale: s, x: full ? (w - W * s) / 2 : w / 2 - center[0] * s, y: full ? h - H * s : h * 0.06 - top * s };
+  if (view.y + H * s < h) view.y = h - H * s;
 }
 glCanvas.addEventListener('wheel', (e) => {
   e.preventDefault();
   const dpr = glCanvas.width / glCanvas.clientWidth;
-  const mx = e.offsetX * dpr, my = e.offsetY * dpr;
-  const k = Math.exp(-e.deltaY * 0.0015);
+  zoomAt(e.offsetX * dpr, e.offsetY * dpr, Math.exp(-e.deltaY * 0.0015));
+}, { passive: false });
+function zoomAt(mx, my, k) {
   view.x = mx - (mx - view.x) * k;
   view.y = my - (my - view.y) * k;
   view.scale *= k;
   viewFitted = false;
-}, { passive: false });
-let drag = null;
+}
+// 滑鼠：拖曳移動。手指：一指讓角色看過去（見 mouseLook.js），兩指移動、縮放，點兩下置中
+const fingers = new Map();
+let tap = { moved: false, at: 0, x: 0, y: 0, last: -1e9 };
+const pinch = () => {
+  const [a, b] = fingers.values();
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, d: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)) };
+};
 glCanvas.addEventListener('pointerdown', (e) => {
-  drag = { x: e.clientX, y: e.clientY };
+  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   glCanvas.setPointerCapture(e.pointerId);
+  if (e.isPrimary) tap = { ...tap, moved: false, at: performance.now(), x: e.clientX, y: e.clientY };
+  else tap.moved = true;
 });
 glCanvas.addEventListener('pointermove', (e) => {
-  if (!drag) return;
-  const dpr = glCanvas.width / glCanvas.clientWidth;
-  view.x += (e.clientX - drag.x) * dpr;
-  view.y += (e.clientY - drag.y) * dpr;
-  drag = { x: e.clientX, y: e.clientY };
+  const p = fingers.get(e.pointerId);
+  if (!p) return;
+  if (Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 10) tap.moved = true;
+  const dpr = glCanvas.width / glCanvas.clientWidth, two = fingers.size === 2;
+  const a = two ? pinch() : p;
+  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (e.pointerType === 'touch' && !two) return;
+  const b = two ? pinch() : fingers.get(e.pointerId);
+  view.x += (b.x - a.x) * dpr;
+  view.y += (b.y - a.y) * dpr;
   viewFitted = false;
+  if (two) {
+    const r = glCanvas.getBoundingClientRect();
+    zoomAt((b.x - r.left) * dpr, (b.y - r.top) * dpr, b.d / a.d);
+  }
 });
-glCanvas.addEventListener('pointerup', () => (drag = null));
+for (const ev of ['pointerup', 'pointercancel']) glCanvas.addEventListener(ev, (e) => {
+  fingers.delete(e.pointerId);
+  const now = performance.now();
+  if (e.pointerType !== 'touch' || ev !== 'pointerup' || !e.isPrimary || tap.moved || now - tap.at > 300) return;
+  if (compact()) document.body.classList.remove('clean'); // 隱藏介面後，點一下畫面恢復
+  if (now - tap.last < 350) viewFitted = true;
+  tap.last = now;
+});
 glCanvas.addEventListener('dblclick', () => {
   viewFitted = true;
 });
@@ -252,6 +310,7 @@ function frame(now) {
         lastFaceAt = now;
         mapper.map(raw, clamp(ddt, 0.001, 0.2));
       }
+      if (settings.camView === 'points') camPreview.draw(raw, video, settings.mapper.mirror);
     }
     if (mapper.out && now - lastFaceAt < 600) tracked = mapper.out;
   }
@@ -267,6 +326,9 @@ function frame(now) {
     mouseLook.update(dt, o, o.reach, lookHead, lookEyes);
     mouseLook.apply(target);
   }
+  // 麥克風：跟鏡頭一起開時，看誰的嘴巴張得大
+  const voice = mic.update(dt, settings.micGain) * settings.micSize;
+  if (mic.running) target.mouthOpen = Math.max(target.mouthOpen, voice);
   // 鏡頭：挑眉時耳朵豎起來、皺眉時往下垂
   if (tracked && settings.ears) for (const s of ['L', 'R']) target['ear' + s] -= target['brow' + s] * 0.6;
   expr.apply(target, dt);
@@ -274,7 +336,7 @@ function frame(now) {
   target.breath = (Math.sin((t * Math.PI * 2) / 3.6) + 1) / 2;
   const lost = tracker.running && !tracked;
   const k = lost ? 1 - Math.exp(-dt * 3) : 1; // 臉不見時慢慢回到正面
-  for (const key in target) params[key] += (target[key] - params[key]) * k;
+  for (const key in target) params[key] += (target[key] - params[key]) * (mic.running && key === 'mouthOpen' ? 1 : k);
   params.ears = ears.update(dt, params, { auto: settings.ears, gain: settings.earGain, expression: expr.active });
   params.fx = settings.fx ? expr.fx : null;
 
@@ -303,7 +365,9 @@ function frame(now) {
   if ((uiTick += dt) > 0.08) {
     uiTick = 0;
     updateHud(tracked, lost);
-    if (tracked || settings.idle || lookEyes) syncParamSliders();
+    if (tracked || settings.idle || lookEyes || mic.running) syncParamSliders();
+    ui.micMeter.style.transform = `scaleX(${mic.open.toFixed(3)})`;
+    mobile.update({ cam: tracker.running, camBusy: ui.camBtn.disabled, mic: mic.running, micBusy: ui.micBtn.disabled, expression: expr.active, full: settings.framing === 'full' });
   }
   requestAnimationFrame(frame);
 }
@@ -341,17 +405,14 @@ function updateRigs(dt) {
   }
   // 轉頭程度：0 = 正面、1 = 四分之三側臉（轉頭幅度滑桿 0.7 = 標準）
   const want = clamp((params.angleX / 30) * (rig.model.rig.turn.yaw / 0.7), -1, 1);
-  // 換圖的那一瞬間轉慢一點，兩張圖才會重疊得準（平常不會感覺到）
-  const max = dt * (side.mix > 0 && side.mix < 1 ? 2.2 : 9);
+  // 追蹤偶爾跳一下時不要整顆頭瞬移
+  const max = dt * 12;
   side.turn += clamp(want - side.turn, -max, max);
-  const turn = side.turn;
-  const dir = turn < 0 ? -1 : 1;
-  if (dir !== side.dir && side.mix === 0 && side.hair === 0) side.dir = dir;
-  // 換邊時，等原本那側淡出完才換
-  const k = dir === side.dir ? Math.min(1, Math.abs(turn)) : 0;
-  side.on = side.on ? k > 0.22 : k > 0.32; // 有一段緩衝，停在中間也不會來回閃
-  side.mix = clamp(side.mix + (side.on ? dt : -dt) / 0.2, 0, 1);
-  // 頭髮跟著角度慢慢混過去（不是一瞬間換掉），看不出在哪裡換的
+  // 正面時兩邊都還沒開始混，所以可以直接換邊
+  side.dir = side.turn < 0 ? -1 : 1;
+  const k = Math.abs(side.turn);
+  // 混合的比例只看角度、不看時間：轉多快就混多快，停在哪裡都一樣，不會有「換圖」的那一刻
+  side.mix = smoothstep(0.12, 0.7, k);
   side.hair = smoothstep(0.1, 0.75, k);
   rig.update(params, dt, { morph: { dir: side.dir, k, turn: side.dir * k } });
   side.rigs[side.dir].update(params, dt, { morph: { dir: side.dir, k: 1 - k, turn: side.dir * k, side: true }, skip: side.mix === 0 && side.hair === 0 });
@@ -365,6 +426,25 @@ function drawLayers(R, hs, pick) {
     renderer.draw(hs[i], L.alpha);
   });
   renderer.clearMask();
+}
+// 鼻子在正面和側臉的畫法不一樣，慢慢混會看到兩個鼻子，所以這一小塊換得比臉快
+function noseSpot() {
+  const mid = (R) => {
+    const e = Object.values(R.model.rig.eyes || {}).map((v) => v.box);
+    const mouth = R.layers.find((L) => L.mouth)?.mouth.pts;
+    if (e.length < 2 || !mouth) return null;
+    const xs = e.map((b) => (b[0] + b[2]) / 2), ey = (e[0][1] + e[0][3] + e[1][1] + e[1][3]) / 4;
+    return { x: (xs[0] + xs[1]) / 2, ey, my: mouth[1], gap: Math.abs(xs[0] - xs[1]) };
+  };
+  const A = mid(rig), B = mid(side.rigs[side.dir]), k = Math.abs(side.turn);
+  if (!A || !B) return null;
+  const at = (key) => A[key] + (B[key] - A[key]) * k;
+  const [x, y] = rig.project({ ...params, angleX: 0 }, at('x'), at('ey') + (at('my') - at('ey')) * 0.58, 0.04, 1);
+  return {
+    x: view.x + x * view.scale, y: view.y + y * view.scale,
+    rx: at('gap') * 0.32 * view.scale, ry: (at('my') - at('ey')) * 0.46 * view.scale,
+    k: smoothstep(0.34, 0.48, k),
+  };
 }
 const HAIR_TOP = new Set(['hairSide', 'hairFront', 'hairFrontBase', 'ahoge', 'ear']);
 function drawRigs() {
@@ -380,11 +460,11 @@ function drawRigs() {
   const isBehind = (d) => side.behind && d.role === 'hairSide'; // 鬢髮
   const firstBody = rig.layers.findIndex((L) => L.def.part !== 'head');
   // 這一組圖層在正面和側臉之間混合，k = 側臉的比例
-  const both = (k, pickA, pickB) => {
+  const both = (k, pickA, pickB, spot) => {
     const a = () => drawLayers(rig, handles, pickA), b = () => drawLayers(S, side.handles, pickB);
     if (k <= 0) a();
     else if (k >= 1) b();
-    else renderer.blend(a, b, k);
+    else renderer.blend(a, b, k, spot);
   };
   // 由後到前：後髮（一直用正面那張，只變形不換圖）→ 身體、脖子 →（鬢髮）→ 臉 → 前髮、側髮、耳朵
   drawLayers(rig, handles, (d, i) => isHead(d) && i < firstBody);
@@ -395,7 +475,7 @@ function drawRigs() {
     drawLayers(rig, handles, (d) => isBehind(d) && d.side === far);
     both(side.hair, (d) => isBehind(d) && d.side !== far, (d) => isBehind(d) && d.side !== far);
   }
-  both(side.mix, (d, i) => isHead(d) && i > firstBody && !isHair(d) && !d.overlay, (d) => isHead(d) && d.role !== 'hairBack' && !isHair(d));
+  both(side.mix, (d, i) => isHead(d) && i > firstBody && !isHair(d) && !d.overlay, (d) => isHead(d) && d.role !== 'hairBack' && !isHair(d), noseSpot());
   both(side.hair, (d, i) => i > firstBody && isHair(d) && !isBehind(d), (d) => isHair(d) && !isBehind(d));
   drawLayers(rig, handles, (d) => d.overlay);
 }
@@ -460,7 +540,7 @@ function updateHud(tracked, lost) {
   if (!tracker.running) s += '｜鏡頭未開啟';
   else if (lost) s += '｜⚠ 沒有偵測到臉';
   else if (tracked && lastRaw) {
-    s += `｜追蹤中  轉 ${lastRaw.yaw.toFixed(0)}° 仰 ${lastRaw.pitch.toFixed(0)}° 歪 ${lastRaw.roll.toFixed(0)}°`;
+    s += compact() ? '｜追蹤中' : `｜追蹤中  轉 ${lastRaw.yaw.toFixed(0)}° 仰 ${lastRaw.pitch.toFixed(0)}° 歪 ${lastRaw.roll.toFixed(0)}°`;
   }
   hud.textContent = s;
 }
@@ -479,6 +559,7 @@ function el(tag, props = {}, ...kids) {
   return e;
 }
 function setStatus(key, text, err = false) {
+  if (key === 'trackStatus' || key === 'micStatus' || err) mobile.toast(text, err);
   const s = ui[key];
   if (!s) return;
   s.textContent = text;
@@ -506,6 +587,27 @@ function check(label, get, set) {
   return el('label', {}, input, label);
 }
 
+const mobile = new MobileUI({
+  el, panel, dock: $('#dock'), strip: $('#exprs'), toast: $('#toast'), expressions: EXPRESSIONS,
+  act: {
+    cam: () => (tracker.running ? stopTracking() : startTracking()),
+    calib: calibrate,
+    mic: toggleMic,
+    view: () => {
+      settings.framing = settings.framing === 'full' ? 'bust' : 'full';
+      saveSettings();
+      viewFitted = true;
+    },
+    expression: (id) => expr.toggle(id),
+    cancel: () => expr.set(null),
+  },
+});
+function hideUI() {
+  document.body.classList.remove('sheet', 'exprs');
+  document.body.classList.add('clean');
+  mobile.toast('點一下畫面恢復');
+}
+
 const paramRows = [];
 function syncParamSliders() {
   for (const r of paramRows) r.refresh();
@@ -513,6 +615,7 @@ function syncParamSliders() {
 
 function buildPanel() {
   panel.innerHTML = '';
+  panel.append(mobile.head);
 
   // 模型
   const modelSel = el('select', { onchange: () => openModel(modelSel.value) });
@@ -546,15 +649,19 @@ function buildPanel() {
     } catch {}
   };
   refreshCams();
-  ui.camBtn = el('button', { class: 'primary', textContent: '開啟鏡頭', onclick: () => (tracker.running ? stopTracking() : startTracking()) });
-  ui.calibBtn = el('button', { textContent: '校正（C）', disabled: true, onclick: calibrate });
+  ui.camBtn = el('button', { class: 'primary', textContent: tracker.running ? '關閉鏡頭' : '開啟鏡頭', onclick: () => (tracker.running ? stopTracking() : startTracking()) });
+  ui.calibBtn = el('button', { textContent: '校正（C）', disabled: !tracker.running, onclick: calibrate });
   ui.trackStatus = el('div', { class: 'status' });
   ui.refreshCams = refreshCams;
   const saveM = () => saveSettings();
+  const viewSel = (ui.viewSel = el('select', { onchange: () => ((settings.camView = viewSel.value), saveM(), syncCamFlip()) }));
+  for (const [k, name] of Object.entries(CAM_VIEWS)) viewSel.append(el('option', { value: k, textContent: name }));
+  viewSel.value = settings.camView;
   panel.append(
     el('h2', { textContent: '視訊追蹤' }),
     el('div', { class: 'btns' }, ui.camBtn, ui.calibBtn),
     el('div', { class: 'row' }, el('label', { textContent: '鏡頭' }), camSel),
+    el('div', { class: 'row' }, el('label', { textContent: '鏡頭預覽' }), viewSel),
     ui.trackStatus,
     el('div', { class: 'note', textContent: '開啟後，看著鏡頭、表情放鬆，按「校正」把現在的姿勢設成正面。' }),
     slider('頭部靈敏度', 0.5, 2.5, 0.05, () => M.sensitivity, (v) => ((M.sensitivity = v), saveM())),
@@ -563,7 +670,6 @@ function buildPanel() {
     el('div', { class: 'checks' },
       check('鏡像（M）', () => M.mirror, (v) => ((M.mirror = v), saveM(), syncCamFlip())),
       check('兩眼同步眨眼', () => M.eyeSync, (v) => ((M.eyeSync = v), saveM())),
-      check('顯示鏡頭畫面', () => settings.showCam, (v) => ((settings.showCam = v), saveM(), syncCamFlip())),
     ),
     el('details', {},
       el('summary', { textContent: '方向不對時：反轉軸向' }),
@@ -576,13 +682,48 @@ function buildPanel() {
     ),
   );
 
+  // 麥克風
+  const micSel = el('select', {
+    onchange: () => {
+      settings.micId = micSel.value;
+      saveSettings();
+      if (mic.running) startMic();
+    },
+  });
+  ui.refreshMics = async () => {
+    try {
+      const mics = await MicMouth.list();
+      micSel.innerHTML = '';
+      micSel.append(el('option', { value: '', textContent: '預設麥克風' }));
+      // 'default'、'communications' 是系統的別名，跟「預設麥克風」重複
+      mics.filter((m) => m.deviceId && !['default', 'communications'].includes(m.deviceId))
+        .forEach((m, i) => micSel.append(el('option', { value: m.deviceId, textContent: m.label || `麥克風 ${i + 1}` })));
+      micSel.value = settings.micId;
+      if (micSel.selectedIndex < 0) micSel.value = '';
+    } catch {}
+  };
+  ui.refreshMics();
+  ui.micBtn = el('button', { class: 'primary', textContent: mic.running ? '關閉麥克風' : '開啟麥克風', onclick: toggleMic });
+  ui.micMeter = el('i');
+  ui.micStatus = el('div', { class: 'status' });
+  panel.append(
+    el('h2', { textContent: '麥克風嘴型' }),
+    el('div', { class: 'btns' }, ui.micBtn),
+    el('div', { class: 'row' }, el('label', { textContent: '麥克風' }), micSel),
+    el('div', { class: 'meter', title: '嘴巴張多大' }, ui.micMeter),
+    ui.micStatus,
+    slider('麥克風靈敏度', 0.3, 3, 0.05, () => settings.micGain, (v) => ((settings.micGain = v), saveSettings())),
+    slider('張嘴幅度', 0.3, 1, 0.05, () => settings.micSize, (v) => ((settings.micSize = v), saveSettings())),
+    el('div', { class: 'note', textContent: '聽你的聲音開合嘴巴，不用開鏡頭（快速鍵 V）。也可以跟鏡頭一起開。' }),
+  );
+
   // 看向滑鼠
   const lookSel = (ui.lookSel = el('select', { onchange: () => ((settings.look = lookSel.value), saveSettings()) }));
   for (const [k, name] of Object.entries(LOOKS)) lookSel.append(el('option', { value: k, textContent: name }));
   lookSel.value = settings.look;
   panel.append(
-    el('h2', { textContent: '看向滑鼠' }),
-    el('div', { class: 'row' }, el('label', { textContent: '跟著滑鼠（L）' }), lookSel),
+    el('h2', { textContent: TOUCH ? '看向手指' : '看向滑鼠' }),
+    el('div', { class: 'row' }, el('label', { textContent: TOUCH ? '跟著手指' : '跟著滑鼠（L）' }), lookSel),
   );
 
   // 表情
@@ -600,7 +741,7 @@ function buildPanel() {
     el('h2', { textContent: '表情' }),
     exprBox,
     el('div', { class: 'checks' }, check('顯示漫畫符號（星星、怒氣、汗）', () => settings.fx, (v) => ((settings.fx = v), saveSettings()))),
-    el('div', { class: 'note', textContent: '也可以按鍵盤 1～9，再按一次或按 0 取消。Wink 會自己結束。做表情時照樣可以轉頭、說話。' }),
+    el('div', { class: 'note desk', textContent: '也可以按鍵盤 1～9，再按一次或按 0 取消。Wink 會自己結束。做表情時照樣可以轉頭、說話。' }),
   );
 
   // 耳朵
@@ -638,7 +779,11 @@ function buildPanel() {
       check('轉頭換成側臉', () => settings.side, (v) => ((settings.side = v), saveSettings())),
       check('綁骨輔助線', () => settings.showGuides, (v) => ((settings.showGuides = v), saveSettings())),
     ),
-    el('div', { class: 'note', textContent: '滾輪縮放、拖曳移動、雙擊置中。H 隱藏面板、L 切換看向滑鼠。網址加上 ?obs 只顯示角色（透明背景）。' }),
+    el('div', { class: 'phone' },
+      el('div', { class: 'btns' }, el('button', { textContent: '隱藏介面', onclick: hideUI })),
+      el('div', { class: 'note', textContent: '隱藏後點一下畫面就會恢復。一指：角色看過來；兩指：移動、縮放；點兩下：置中。' }),
+    ),
+    el('div', { class: 'note desk', textContent: '滾輪縮放、拖曳移動、雙擊置中。H 隱藏面板、L 切換看向滑鼠。H 也會藏起鏡頭預覽。網址加上 ?obs 只顯示角色（透明背景）。' }),
   );
 
   ui.rigBox = el('div');
@@ -659,6 +804,7 @@ function buildRigUI() {
     slider('身體立體深度', 0, 1, 0.01, () => R.body.depth, (v) => (R.body.depth = v)),
     slider('呼吸幅度', 0, 15, 0.1, () => R.body.breathAmp, (v) => (R.body.breathAmp = v), (v) => v.toFixed(1)),
     slider('物理擺動總倍率', 0, 2.5, 0.01, () => R.physicsGain, (v) => (R.physicsGain = v)),
+    slider('髮尾甩動', 0, 2, 0.01, () => R.tipGain, (v) => (R.tipGain = v)),
   ];
 
   // 圖層表
@@ -746,7 +892,10 @@ function buildRigUI() {
 }
 
 function syncCamFlip() {
-  video.classList.toggle('show', settings.showCam && tracker.running);
+  video.classList.toggle('show', settings.camView === 'real' && tracker.running);
+  const points = settings.camView === 'points' && tracker.running;
+  camPreview.canvas.classList.toggle('show', points);
+  if (points) camPreview.draw(null, video, true);
   video.classList.toggle('noflip', !settings.mapper.mirror);
 }
 
@@ -770,7 +919,7 @@ async function startTracking() {
   } catch (e) {
     console.error(e);
     tracker.stop();
-    const msg = e.name === 'NotAllowedError' ? '鏡頭權限被拒絕，請在網址列允許使用鏡頭' : e.message;
+    const msg = e.name === 'NotAllowedError' ? '鏡頭權限被拒絕，請在瀏覽器的網站設定允許使用鏡頭' : e.message;
     setStatus('trackStatus', '無法開啟：' + msg, true);
   }
   ui.camBtn.disabled = false;
@@ -778,11 +927,41 @@ async function startTracking() {
 }
 function stopTracking() {
   tracker.stop();
+  if (settings.camView === 'real') {
+    settings.camView = ui.viewSel.value = 'points';
+    saveSettings();
+  }
   ui.camBtn.textContent = '開啟鏡頭';
   ui.calibBtn.disabled = true;
   setStatus('trackStatus', '');
   syncCamFlip();
 }
+async function startMic() {
+  ui.micBtn.disabled = true;
+  setStatus('micStatus', '');
+  try {
+    await mic.start(settings.micId);
+    setStatus('micStatus', '聆聽中，說句話試試看。');
+    ui.refreshMics();
+  } catch (e) {
+    console.error(e);
+    const msg = { NotAllowedError: '麥克風權限被拒絕，請在瀏覽器的網站設定允許使用麥克風', NotFoundError: '找不到麥克風' }[e.name] || e.message;
+    setStatus('micStatus', '無法開啟：' + msg, true);
+  }
+  ui.micBtn.disabled = false;
+  ui.micBtn.textContent = mic.running ? '關閉麥克風' : '開啟麥克風';
+}
+function stopMic(msg = '') {
+  mic.stop();
+  ui.micBtn.textContent = '開啟麥克風';
+  setStatus('micStatus', msg, !!msg);
+}
+function toggleMic() {
+  if (ui.micBtn.disabled) return;
+  if (mic.running) stopMic();
+  else startMic();
+}
+mic.onlost = () => stopMic('麥克風斷線了');
 function calibrate() {
   if (mapper.calibrate(lastRaw)) {
     mapper.reset();
@@ -797,9 +976,10 @@ window.addEventListener('keydown', (e) => {
   if (ex) return expr.toggle(ex.id);
   if (e.key === '0') return expr.set(null);
   if (e.key === 'h' || e.key === 'H') {
-    panel.style.display = panel.style.display === 'none' ? '' : 'none';
+    document.body.classList.toggle('clean');
     viewFitted = true;
   } else if (e.key === 'e' || e.key === 'E') ears.twitch();
+  else if (e.key === 'v' || e.key === 'V') toggleMic();
   else if (e.key === 'c' || e.key === 'C') calibrate();
   else if (e.key === 'l' || e.key === 'L') {
     const keys = Object.keys(LOOKS);
@@ -815,10 +995,11 @@ window.addEventListener('keydown', (e) => {
 });
 
 // 給除錯用
-window.l2d = { get rig() { return rig; }, get side() { return side; }, params, manual, settings, tracker, mapper, mouseLook, ears, setExpression: (id, keep) => expr.set(id, keep) };
+window.l2d = { get rig() { return rig; }, get side() { return side; }, params, manual, settings, tracker, mapper, mouseLook, ears, mic, setExpression: (id, keep) => expr.set(id, keep) };
 
 buildPanel();
 openModel(settings.model).then(() => {
   if (query.has('cam')) startTracking();
+  if (query.has('mic')) startMic();
 });
 requestAnimationFrame(frame);
