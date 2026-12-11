@@ -1,0 +1,25 @@
+# 套件
+node_modules/
+dist/
+
+# 圖片（角色的原圖、部位圖、截圖）
+art/
+PICs/
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.bmp
+*.psd
+
+# 模型（拆好的圖層、綁骨設定、臉部追蹤模型；後者用 npm run setup 下載）
+public/models/
+public/mediapipe/
+*.task
+*.wasm
+
+# 個人設定、暫存
+.claude/settings.local.json
+.env*
+*.log
